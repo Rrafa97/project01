@@ -198,7 +198,7 @@ function spawnPos(){
     for (const o of players.values()) d = Math.min(d, Math.hypot(o.x - x, o.z - z));
     if (d > bestD){ bestD = d; best = { x, z }; }
   }
-  return best || { x:50, z:50 };
+  return best || { x:GRID/2, z:GRID/2 };
 }
 function countScores(){
   const colorCells = new Array(COLOR_COUNT).fill(0);
