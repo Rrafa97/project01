@@ -1,0 +1,7 @@
+{
+  "name": "splat-game",
+  "version": "1.0.0",
+  "description": "喷射战士 2.5D Web 复刻",
+  "main": "server.js",
+  "dependencies": { "ws": "^8.18.0" }
+}
