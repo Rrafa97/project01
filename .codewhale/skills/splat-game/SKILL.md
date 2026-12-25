@@ -51,7 +51,7 @@ description: Use when modifying, debugging, or extending the PROJECT01/splat 2.5
 - **玩家/镜头**：`makePlayerEntry()`（圣诞装 + 铁布衫/无敌光环）、`updateLocalPlayerMesh()`、`updateCamera()`（2.5D 斜俯视 `camThird`）、`updateMovement()`（基础速度 7）。
 - **战斗**：`updateFiring()`、`meleeSwing()`、`fireWeapon()`、`spawnProjectile()`、`updateProjectiles()`、`explodeAt()`、`localHitEnemy()`、`hurtFeedback()`、`doHitstop()`。
 - **技能**：`trySkill(slot)` 分发；实现：`startWave / castInkRain / castTsunami / castFog / startBurrow / startDash / fireBeam / skillTripleBlast / skillQuake / skillHeal / startScope / castIronShirt / skillSecretBlade / skillSpinKick / castInvincible / skillBranchWhirl`；远程表现：`onRemoteSkill()`；掉落/拾取：`createPickup / collectPickup / offerSkill / equipSkill / updateSkillUI`。
-- **AI**：`addBot()`（随机名字 `BOT_NAME_POOL`、随机武器/技能，目标数量 `BOT_TARGET=4`）、`updateBots()`、`botShoot/botMelee/botCastSkill`、`botHitPlayer/botKo`。
+- **AI**：`addBot()`（随机名字 `BOT_NAME_POOL`、随机武器/技能，目标数量 `BOT_TARGET=4`）、`updateBots()`、`pickBotTarget/botTargetPos`（目标在玩家与其它 AI 间切换）、`botShoot/botMelee/botCastSkill`、`botHitPlayer/botHitBot/botKo`（AI 之间会互相攻击、互相击杀）。
 - **圣诞掉落/美食**：`CHRISTMAS_DROPS`、`buildChristmasDropModel()`、`createChristmasDrop()`、`updateChristmasDrops()`、`collectChristmasDrop()`、`clearChristmasDrops()`。
 - **墨迹吸收**：`updateInkAbsorb()`（己方回血/涨上限/经验；`state.suppressHitstop` 抑制停止帧）。
 - **开山地形**：`initMountainTerrain()`、`terrainHeightAt()`、`updateMountainTerrain()`、`updateLocalTerrainJump()`；方块波里 `mountainRaiseBlock/mountainSinkBlock`。
@@ -70,7 +70,7 @@ description: Use when modifying, debugging, or extending the PROJECT01/splat 2.5
 - **加载页**：`bootGame()` 必须等场景、BGM、着色器/首帧、字体全部就绪才 `finishLoading()`；DEBUG 模式在加载完成后 `enterGame()`，否则 `checkSession()`。
 - **技能接入三件套**：`SKILLS` 定义 → `trySkill` 的 switch → `onRemoteSkill` 的远程表现。锁定类技能（秘刃/回旋踢）无目标时不进入冷却。AI 技能在 `botCastSkill` 里补分支并在 `BOT_SKILL_POOL` 注册。
 - **钱塘怒涛**已缩小（宽 22、持续 2.4s、速度 13、起浪距离 14），别改回 46。
-- **AI**：单人最多 4 个（首个立即加入，其余约 0.7s 间隔）；名字从 `BOT_NAME_POOL` 随机不重复；每 bot 2 个随机技能。
+- **AI**：单人最多 4 个（首个立即加入，其余约 0.7s 间隔）；名字从 `BOT_NAME_POOL` 随机不重复；每 bot 2 个随机技能。**AI 之间也会互相攻击**：`pickBotTarget` 在玩家与其它 AI 间加权选目标，弹丸/近战/技能/爆炸/浪潮/疏枝都通过 `botHitBot` 互伤，`botKo(bot,{byPlayer:false,attacker})` 不计入玩家击杀；新增 AI 攻击/伤害代码时必须同时考虑玩家与其它 AI 两类目标（注意 `p.ownerId` 与 `w.bot`）。
 - **移动速度**：玩家基础 7（升级「踏水」每级 +10%），冲刺 15/16，土行 22，AI 6.3/5.5；已刻意放慢。
 - **HUD**：纯文字 + `-webkit-text-stroke` + `text-shadow`，无背景/边框/圆角；排行榜 `left:14px; top:82px`；主题 CSS 类只需 `theme-christmas`。
 - `node server.js` 需要先停掉占用的 3032 端口进程；无头测试结束记得 kill Chrome 与 server。

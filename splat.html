@@ -4634,6 +4634,7 @@ function spawnProjectile(opts){
 
   const p = {
     mesh, vel, color, local:!!local, side, splash, config, weapon:config.id, baseY,
+    ownerId: opts.ownerId || null,
     dmg:config.dmg || 0, paintR:config.paintR || 2, blastR:config.blastR || 0,
     pierce:!!config.pierce, gravity:config.gravity || 0,
     age:0, life:(config.life || 0.8) * rangeMul, hitIds:null, trailT:0, paintT:0.02,
@@ -4709,17 +4710,41 @@ function updateProjectiles(dt){
         }
       }
     } else if (p.side === "bot" && !p.splash){
-      const px = mePos.x - HALF, pz = mePos.z - HALF;
-      const hx = pos.x - px, hz = pos.z - pz;
-      if (pos.y < 3.2 && hx*hx + hz*hz < 1.7*1.7 && state.invuln <= 0 && !((state.invincibleT || 0) > 0)){
-        const bot = findBotByColor(p.color);
-        if (p.blastR > 0){
-          explodeAt(pos.x, pos.z, p.color, p.blastR, p.dmg, p.side);
-        } else {
-          botHitPlayer(bot, p.dmg, pos.x, pos.z);
-          onProjectileLand(pos.x, pos.z, p, true);
+      const shooter = (p.ownerId && findBot(p.ownerId)) || findBotByColor(p.color) || null;
+      // 先判定玩家
+      {
+        const px = mePos.x - HALF, pz = mePos.z - HALF;
+        const hx = pos.x - px, hz = pos.z - pz;
+        if (pos.y < 3.2 && hx*hx + hz*hz < 1.7*1.7 && state.invuln <= 0 && !((state.invincibleT || 0) > 0)){
+          if (p.blastR > 0){
+            explodeAt(pos.x, pos.z, p.color, p.blastR, p.dmg, p.side, p.ownerId);
+          } else {
+            botHitPlayer(shooter, p.dmg, pos.x, pos.z);
+            onProjectileLand(pos.x, pos.z, p, true);
+          }
+          remove = true;
         }
-        remove = true;
+      }
+      // AI 的墨弹也会打中其它 AI（不会打中自己）
+      if (!remove){
+        for (const ob of bots){
+          if (ob === shooter || ob.hp <= 0) continue;
+          if (p.pierce && p.hitIds && p.hitIds.has(ob.id)) continue;
+          if (ob.invuln > 0 || (ob.invT || 0) > 0) continue;
+          const ox = ob.x - HALF, oz = ob.z - HALF;
+          const hx = pos.x - ox, hz = pos.z - oz;
+          if (pos.y < 3.2 && hx*hx + hz*hz < 1.7*1.7){
+            if (p.blastR > 0){
+              explodeAt(pos.x, pos.z, p.color, p.blastR, p.dmg, p.side, p.ownerId);
+              remove = true;
+            } else {
+              if (shooter) botHitBot(shooter, ob, p.dmg, ox, oz);
+              if (p.pierce){ if (!p.hitIds) p.hitIds = new Set(); p.hitIds.add(ob.id); }
+              else { onProjectileLand(pos.x, pos.z, p, true); remove = true; }
+            }
+            break;
+          }
+        }
       }
     }
 
@@ -4761,7 +4786,7 @@ function onProjectileLand(wx, wz, p, small){
   }
 }
 
-function explodeAt(wx, wz, team, r, dmg, side){
+function explodeAt(wx, wz, team, r, dmg, side, ownerId){
   if (side === true) side = "me";
   if (!side || side === false) side = "remote";
   const paints = side === "me" || side === "bot";
@@ -4792,10 +4817,23 @@ function explodeAt(wx, wz, team, r, dmg, side){
       const ddx = tw.x - wx, ddz = tw.z - wz;
       if (ddx*ddx + ddz*ddz < (r + 0.6) * (r + 0.6)) localHitEnemy(id, e, dmg, tw.x, tw.z);
     }
-  } else if (side === "bot" && state.invuln <= 0 && !((state.invincibleT || 0) > 0)){
-    const px = mePos.x - HALF, pz = mePos.z - HALF;
-    const ddx = px - wx, ddz = pz - wz;
-    if (ddx*ddx + ddz*ddz < (r + 0.6) * (r + 0.6)) botHitPlayer(findBotByColor(team), dmg, wx, wz);
+  } else if (side === "bot"){
+    const attacker = (ownerId && findBot(ownerId)) || findBotByColor(team) || null;
+    if (!(attacker && (attacker.invT || 0) > 0)){
+      // 玩家
+      if (state.invuln <= 0 && !((state.invincibleT || 0) > 0)){
+        const px = mePos.x - HALF, pz = mePos.z - HALF;
+        const ddx = px - wx, ddz = pz - wz;
+        if (ddx*ddx + ddz*ddz < (r + 0.6) * (r + 0.6)) botHitPlayer(attacker, dmg, wx, wz);
+      }
+      // 爆炸范围内的其它 AI（AI 互伤，排除施放者自己）
+      for (const ob of bots){
+        if (!attacker || ob === attacker || ob.hp <= 0) continue;
+        const ox = ob.x - HALF, oz = ob.z - HALF;
+        const ddx = ox - wx, ddz = oz - wz;
+        if (ddx*ddx + ddz*ddz < (r + 0.6) * (r + 0.6)) botHitBot(attacker, ob, dmg, ox, oz);
+      }
+    }
   }
   sfx("boom");
 }
@@ -4884,6 +4922,36 @@ function syncBotPos(bot){
   bot.e.group.position.z = bot.z - HALF;
 }
 
+// 机器人当前目标（"me" 玩家 或 另一个 AI），返回网格坐标
+function botTargetPos(bot){
+  if (bot.targetId && bot.targetId !== "me"){
+    const tb = findBot(bot.targetId);
+    if (tb && tb !== bot && tb.hp > 0) return { id:tb.id, x:tb.x, z:tb.z, bot:tb, isPlayer:false };
+  }
+  return { id:"me", x:mePos.x, z:mePos.z, isPlayer:true };
+}
+// 为机器人选择攻击目标：玩家与其它 AI 都在候选里（AI 会互相攻击）
+function pickBotTarget(bot){
+  const cands = [];
+  if (state.myHp > 0) cands.push({ id:"me", x:mePos.x, z:mePos.z, isPlayer:true });
+  for (const o of bots){
+    if (o === bot || o.hp <= 0) continue;
+    cands.push({ id:o.id, x:o.x, z:o.z, isPlayer:false });
+  }
+  if (!cands.length){ bot.targetId = "me"; bot.targetT = 1.5; return; }
+  let best = null, bestW = -1;
+  for (const c of cands){
+    const d = Math.hypot(c.x - bot.x, c.z - bot.z);
+    let w = 1 / Math.pow(1 + d / 9, 1.7);   // 越近越容易被盯上
+    if (c.isPlayer) w *= bot.preferBots ? 0.5 : 1.8;
+    else w *= bot.preferBots ? 2.4 : 0.95;
+    w *= 0.6 + Math.random() * 0.8;
+    if (w > bestW){ bestW = w; best = c; }
+  }
+  bot.targetId = best.id;
+  bot.targetT = 1.8 + Math.random() * 2.4;
+}
+
 function addBot(){
   if (bots.length >= BOT_TARGET) return null;
   const color = pickBotColor();
@@ -4911,6 +4979,7 @@ function addBot(){
     fireAcc:0, strafe: Math.random() < 0.5 ? 1 : -1, strafeT: 1 + Math.random() * 2,
     invuln: 1.2, hurtT: 0, inkAcc: 0,
     skills:[s1, s2], skillCds:{}, ironT:0, invT:0, ironFlash:0,
+    targetId: "me", targetT: 0, preferBots: Math.random() < 0.55, botKills: 0,
   };
   bots.push(bot);
   drawLabel(e.label, mhp, mhp);
@@ -4921,22 +4990,60 @@ function addBot(){
   return bot;
 }
 
-// 机器人施放技能
-function botCastSkill(bot, sid, dx, dz, dist, aimA){
+// 机器人施放技能（目标可以是玩家，也可以是其它 AI；范围技能对周围所有敌人生效）
+function botCastSkill(bot, sid, dx, dz, dist, aimA, tx, tz, targetId){
   const sk = SKILLS[sid];
   if (!sk) return false;
+  if (tx == null || tz == null){ tx = mePos.x; tz = mePos.z; }
+  if (!targetId) targetId = "me";
   const bx = bot.x - HALF, bz = bot.z - HALF;
   const team = bot.color;
   const col = colorCss(team);
-  const hitPlayer = (dmg, wx, wz, knock) => {
-    if ((bot.invT || 0) > 0) return;
-    if ((state.invincibleT || 0) > 0) return;
+  const twx = tx - HALF, twz = tz - HALF;
+  const hitMe = (dmg, wx, wz, knock) => {
+    if ((bot.invT || 0) > 0) return;              // 无敌的 AI 不造成伤害
+    if ((state.invincibleT || 0) > 0) return;      // 玩家无敌
+    if (state.invuln > 0 || state.myHp <= 0) return;
     if (knock && !((state.ironShirtT || 0) > 0)){
       const fixed = resolveCircle((mePos.x + knock.dx * knock.dist) - HALF, (mePos.z + knock.dz * knock.dist) - HALF, 0.9);
       mePos.x = clamp(fixed.x + HALF, 2, GRID - 2);
       mePos.z = clamp(fixed.z + HALF, 2, GRID - 2);
     }
     botHitPlayer(bot, Math.round(dmg * aiScale()), wx, wz);
+  };
+  const knockBotAway = (ob, ux, uz, kn) => {
+    if ((ob.ironT || 0) > 0) return;              // 铁布衫：不被击退
+    const fixed = resolveCircle((ob.x + ux * kn) - HALF, (ob.z + uz * kn) - HALF, 0.9);
+    ob.x = clamp(fixed.x + HALF, 2, GRID - 2);
+    ob.z = clamp(fixed.z + HALF, 2, GRID - 2);
+    syncBotPos(ob);
+  };
+  // 锁定单个目标（玩家或另一个 AI）
+  const hitTarget = (dmg, wx, wz, knock) => {
+    if (targetId === "me"){ hitMe(dmg, wx, wz, knock); return; }
+    const ob = findBot(targetId);
+    if (!ob || ob === bot || ob.hp <= 0) return;
+    if ((bot.invT || 0) > 0 || (ob.invT || 0) > 0 || ob.invuln > 0) return;
+    if (knock) knockBotAway(ob, knock.dx, knock.dz, knock.dist);
+    botHitBot(bot, ob, Math.round(dmg * aiScale()), ob.x - HALF, ob.z - HALF);
+  };
+  // 范围命中：玩家 + 其它所有 AI（排除自己）
+  const hitArea = (cx, cz, radius, dmg, knockDist) => {
+    const px = mePos.x - HALF, pz = mePos.z - HALF;
+    const pd = Math.hypot(px - cx, pz - cz);
+    if (pd < radius){
+      const k = knockDist && pd > 0.01 ? { dx:(px - cx) / pd, dz:(pz - cz) / pd, dist: knockDist } : null;
+      hitMe(dmg, cx, cz, k);
+    }
+    for (const ob of bots){
+      if (ob === bot || ob.hp <= 0) continue;
+      const ox = ob.x - HALF, oz = ob.z - HALF;
+      const dd = Math.hypot(ox - cx, oz - cz);
+      if (dd >= radius) continue;
+      if ((bot.invT || 0) > 0 || (ob.invT || 0) > 0 || ob.invuln > 0) continue;
+      if (knockDist && dd > 0.01) knockBotAway(ob, (ox - cx) / dd, (oz - cz) / dd, knockDist);
+      botHitBot(bot, ob, Math.round(dmg * aiScale()), ox, oz);
+    }
   };
   switch (sid){
     case "secret": {
@@ -4945,29 +5052,31 @@ function botCastSkill(bot, sid, dx, dz, dist, aimA){
         const f = i / 8;
         spawnParticles(bx + dx * dist * f, 0.9, bz + dz * dist * f, team, 3, { speed:6, up:4, life:0.4, white:0.15 });
       }
-      const dest = resolveCircle((mePos.x - dx * 2.2) - HALF, (mePos.z - dz * 2.2) - HALF, 0.9);
+      const dest = resolveCircle((tx - dx * 2.2) - HALF, (tz - dz * 2.2) - HALF, 0.9);
       bot.x = clamp(dest.x + HALF, 2, GRID - 2);
       bot.z = clamp(dest.z + HALF, 2, GRID - 2);
       syncBotPos(bot);
-      addSlashFx(mePos.x - HALF, mePos.z - HALF, Math.atan2(dx, dz), 4.4, col);
-      addRing(mePos.x - HALF, mePos.z - HALF, 0.5, 7, col, 0.5);
-      addImpactRays(mePos.x - HALF, mePos.z - HALF, col, 14);
-      spawnParticles(mePos.x - HALF, 1.3, mePos.z - HALF, team, 54, { speed:17, up:8, life:0.8, white:0.2 });
+      addSlashFx(twx, twz, Math.atan2(dx, dz), 4.4, col);
+      addRing(twx, twz, 0.5, 7, col, 0.5);
+      addImpactRays(twx, twz, col, 14);
+      spawnParticles(twx, 1.3, twz, team, 54, { speed:17, up:8, life:0.8, white:0.2 });
       doHitstop(0.09); shake = Math.max(shake, 1.3); fxFlash = Math.max(fxFlash, 0.1); fxFlashColor = "#ffffff";
-      hitPlayer(52, mePos.x - HALF, mePos.z - HALF);
+      hitTarget(52, twx, twz);
       sfx("secret_blade");
-      announce("秘刃", bot.name + " 锁定你斩出一刀!", col);
+      const tname = targetId === "me" ? "你" : ((findBot(targetId) || {}).name || "对手");
+      announce("秘刃", bot.name + " 锁定" + tname + "斩出一刀!", col);
       return true;
     }
     case "kick": {
       if (dist > 7.5) return false;
-      addSlashFx(mePos.x - HALF, mePos.z - HALF, Math.atan2(dx, dz), 3.8, col);
-      addRing(mePos.x - HALF, mePos.z - HALF, 0.5, 7, col, 0.5);
-      spawnParticles(mePos.x - HALF, 1.2, mePos.z - HALF, team, 50, { speed:18, up:8, life:0.8, white:0.2 });
+      addSlashFx(twx, twz, Math.atan2(dx, dz), 3.8, col);
+      addRing(twx, twz, 0.5, 7, col, 0.5);
+      spawnParticles(twx, 1.2, twz, team, 50, { speed:18, up:8, life:0.8, white:0.2 });
       doHitstop(0.09); shake = Math.max(shake, 1.3); fxFlash = Math.max(fxFlash, 0.1); fxFlashColor = "#ffffff";
-      hitPlayer(40, mePos.x - HALF, mePos.z - HALF, { dx, dz, dist: 8 });
+      hitTarget(40, twx, twz, { dx, dz, dist: 8 });
       sfx("spin_kick");
-      announce("回旋踢", bot.name + " 将你飞踢出去!", col);
+      const tname = targetId === "me" ? "你" : ((findBot(targetId) || {}).name || "对手");
+      announce("回旋踢", bot.name + " 将" + tname + "飞踢出去!", col);
       return true;
     }
     case "branch": {
@@ -4994,7 +5103,7 @@ function botCastSkill(bot, sid, dx, dz, dist, aimA){
       addRing(bx, bz, 0.5, 12, col, 0.5);
       spawnParticles(bx, 1.0, bz, team, 34, { speed:12, up:6, life:0.7, white:0.3 });
       doHitstop(0.04); shake = Math.max(shake, 0.8);
-      hitPlayer(24, bx, bz, { dx, dz, dist: 3.5 });
+      hitArea(bx, bz, 7, 24, 3.5);
       return true;
     }
     case "dash": {
@@ -5006,16 +5115,16 @@ function botCastSkill(bot, sid, dx, dz, dist, aimA){
       bot.z = clamp(dest.z + HALF, 2, GRID - 2);
       syncBotPos(bot);
       addRing(bot.x - HALF, bot.z - HALF, 0.4, 4, col, 0.4);
-      if (Math.hypot(mePos.x - bot.x, mePos.z - bot.z) < 2.6) hitPlayer(16, bot.x - HALF, bot.z - HALF);
+      hitArea(bot.x - HALF, bot.z - HALF, 2.8, 16, 0);
       return true;
     }
     case "triple": {
       for (let i = 0; i < 3; i++){
         delayedBlasts.push({
           t: 0.14 + i * 0.16,
-          wx: clamp(mePos.x - HALF + dx * (i * 2.2 - 1.5), -HALF + 2, HALF - 2),
-          wz: clamp(mePos.z - HALF + dz * (i * 2.2 - 1.5), -HALF + 2, HALF - 2),
-          color: team, r: 3.4, dmg: Math.round(18 * aiScale()), local:false, side: "bot",
+          wx: clamp(twx + dx * (i * 2.2 - 1.5), -HALF + 2, HALF - 2),
+          wz: clamp(twz + dz * (i * 2.2 - 1.5), -HALF + 2, HALF - 2),
+          color: team, r: 3.4, dmg: Math.round(18 * aiScale()), local:false, side: "bot", ownerId: bot.id,
         });
       }
       return true;
@@ -5029,10 +5138,17 @@ function botCastSkill(bot, sid, dx, dz, dist, aimA){
       fxBeams2d.push({ x0:s0.x, y0:s0.y, x1:s1.x, y1:s1.y, color:col, life:0.25, max:0.25 });
       addImpactRays(ex, ez, col, 10);
       shake = Math.max(shake, 0.6);
-      const rx = mePos.x - bot.x, rz = mePos.z - bot.z;
-      const along = rx * dx + rz * dz;
-      const perp = Math.abs(rx * dz - rz * dx);
-      if (along > 0 && along < 26 && perp < 2.0) hitPlayer(28, bx, bz);
+      const hitAlong = (gx, gz, isMe, ob) => {
+        const rx = gx - bot.x, rz = gz - bot.z;
+        const along = rx * dx + rz * dz;
+        const perp = Math.abs(rx * dz - rz * dx);
+        if (along > 0 && along < 26 && perp < 2.0){
+          if (isMe) hitMe(28, bx, bz);
+          else if (ob) botHitBot(bot, ob, Math.round(28 * aiScale()), ob.x - HALF, ob.z - HALF);
+        }
+      };
+      hitAlong(mePos.x, mePos.z, true, null);
+      for (const ob of bots){ if (ob !== bot && ob.hp > 0) hitAlong(ob.x, ob.z, false, ob); }
       return true;
     }
     case "heal": {
@@ -5081,6 +5197,28 @@ function botHitPlayer(bot, dmg, wx, wz){
   if (state.myHp <= 0) localPlayerKo();
 }
 
+// AI 攻击命中另一个 AI：扣血、特效、击倒重生；尊重无敌与铁布衫
+function botHitBot(attacker, target, dmg, wx, wz, opts){
+  if (!attacker || !target || attacker === target) return false;
+  if (target.hp <= 0) return false;
+  if ((attacker.invT || 0) > 0) return false;       // 施法者无敌：不造成伤害
+  if ((target.invT || 0) > 0) return false;         // 目标无敌：不被击中
+  if (target.invuln > 0) return false;              // 重生保护
+  dmg = Math.max(1, Math.round(dmg));
+  const iron = (target.ironT || 0) > 0;
+  if (iron) target.ironFlash = 0.45;                // 铁布衫：不受击退，金光高亮
+  target.hp = Math.max(0, target.hp - dmg);
+  target.hurtT = opts && opts.hurtT != null ? opts.hurtT : 0.3;
+  target.e.hp = target.hp;
+  if (target.e.data) target.e.data.hp = target.hp;
+  drawLabel(target.e.label, target.hp, target.maxHp);
+  addRing(wx, wz, 0.3, 2.6, colorCss(attacker.color), 0.28);
+  spawnParticles(wx, 1.1, wz, attacker.color, 14, { speed:8, up:4, life:0.5, white:0.2 });
+  addDamageText(wx, 2.2, wz, dmg, colorCss(attacker.color));
+  if (target.hp <= 0) botKo(target, { byPlayer:false, attacker });
+  return true;
+}
+
 function localPlayerKo(){
   if (state.scopeActive) endScope();
   const sp = randomSpawn();
@@ -5100,20 +5238,30 @@ function localPlayerKo(){
   updateHud();
 }
 
-function botKo(bot){
+function botKo(bot, opts){
+  opts = opts || {};
+  const byPlayer = opts.byPlayer !== false;   // 默认是玩家击杀（兼容旧调用）
+  const attacker = opts.attacker || null;
   const wx = bot.x - HALF, wz = bot.z - HALF;
-  state.myKills = (state.myKills || 0) + 1;
-  state.combo = (state.combo || 0) + 1;
-  state.comboT = 2.4;
-  onKillReward();
-  addRing(wx, wz, 0.5, 6, "#ffffff", 0.5);
+  const fxCol = byPlayer ? "#ffffff" : colorCss(attacker ? attacker.color : bot.color);
+  addRing(wx, wz, 0.5, 6, fxCol, 0.5);
   spawnParticles(wx, 1.3, wz, bot.color, 36, { speed:11, up:7, life:0.8, white:0.4 });
-  addImpactRays(wx, wz, "#ffffff", 16);
-  doHitstop(0.14);
-  fxFlash = Math.max(fxFlash, 0.32);
-  fxFlashColor = "#ffffff";
-  shake = Math.max(shake, 2.0);
-  announce("击倒 " + (bot.name || "AI") + "!", state.combo > 1 ? ("COMBO ×" + state.combo) : "+1 KILL", colorCss(state.myColor));
+  addImpactRays(wx, wz, fxCol, 16);
+  if (byPlayer){
+    state.myKills = (state.myKills || 0) + 1;
+    state.combo = (state.combo || 0) + 1;
+    state.comboT = 2.4;
+    onKillReward();
+    doHitstop(0.14);
+    fxFlash = Math.max(fxFlash, 0.32);
+    fxFlashColor = "#ffffff";
+    shake = Math.max(shake, 2.0);
+    announce("击倒 " + (bot.name || "AI") + "!", state.combo > 1 ? ("COMBO ×" + state.combo) : "+1 KILL", colorCss(state.myColor));
+  } else if (attacker){
+    // AI 击倒 AI：不计入玩家击杀 / 奖励，也不触发玩家停止帧
+    attacker.botKills = (attacker.botKills || 0) + 1;
+    announce((attacker.name || "AI") + " 击倒了 " + (bot.name || "AI"), "AI 之间也会互相攻击", colorCss(attacker.color));
+  }
   sfx("ko");
   bot.maxHp = botMaxHp();
   bot.hp = bot.maxHp;
@@ -5122,6 +5270,7 @@ function botKo(bot){
   bot.z = clamp(sp.z, 3, GRID - 3);
   bot.invuln = 1.6;
   bot.ironT = 0; bot.invT = 0; bot.ironFlash = 0; bot.skillCds = {};
+  bot.targetId = "me"; bot.targetT = 0;
   bot.e.target.x = bot.x; bot.e.target.z = bot.z;
   bot.e.group.position.set(bot.x - HALF, 0, bot.z - HALF);
   bot.e.hp = bot.hp;
@@ -5137,13 +5286,16 @@ function botShoot(bot, w, yaw){
   if (e.muzzle){
     e.group.updateMatrixWorld(true);
     const v = e.muzzle.getWorldPosition(new THREE.Vector3());
-    ox = v.x; oy = Math.max(1.0, v.y); oz = v.z;
+    // 模型位置因平滑追踪滞后较多（瞬移/冲刺后）时，以逻辑坐标为准，避免弹道起点错位
+    if (Math.hypot(v.x - (bot.x - HALF), v.z - (bot.z - HALF)) < 2.5){
+      ox = v.x; oy = Math.max(1.0, v.y); oz = v.z;
+    }
   }
   const dir = { dx: Math.sin(yaw), dz: Math.cos(yaw) };
   const n = w.pellets || 1;
   for (let i = 0; i < n; i++){
     const cfg = Object.assign({}, w, { dmg: Math.round((w.dmg || 1) * aiScale()) });
-    spawnProjectile({ team:bot.color, wx:ox, wy:oy, wz:oz, dir, config:cfg, local:false, side:"bot", baseY: terrainHeightAt(bot.x - HALF, bot.z - HALF) });
+    spawnProjectile({ team:bot.color, wx:ox, wy:oy, wz:oz, dir, config:cfg, local:false, side:"bot", ownerId:bot.id, baseY: terrainHeightAt(bot.x - HALF, bot.z - HALF) });
   }
   triggerRecoil(e, 1);
 }
@@ -5175,14 +5327,21 @@ function botMelee(bot, w, yaw, range, arc, dmg){
   addSlashFx(bot.x - HALF, bot.z - HALF, yaw, range, colorCss(bot.color));
   triggerRecoil(bot.e, 1.1);
   spawnParticles(bot.x - HALF + Math.sin(yaw) * 1.4, 0.6, bot.z - HALF + Math.cos(yaw) * 1.4, bot.color, 8, { speed:7, up:3.5, life:0.4 });
-  const dx = mePos.x - bot.x, dz = mePos.z - bot.z;
-  const dist = Math.hypot(dx, dz);
-  if (dist < range + 0.8){
+  // 近战命中判定：玩家与其它 AI 都会被击中
+  const tryHit = (id, tx, tz, isMe) => {
+    const dx = tx - bot.x, dz = tz - bot.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist > range + 0.8) return;
     let da = Math.atan2(dx, dz) - yaw;
     while (da > Math.PI) da -= TAU;
     while (da < -Math.PI) da += TAU;
-    if (Math.abs(da) < arc * 0.65) botHitPlayer(bot, Math.round(dmg * aiScale()), bot.x - HALF, bot.z - HALF);
-  }
+    if (Math.abs(da) >= arc * 0.65) return;
+    const dealt = Math.round(dmg * aiScale());
+    if (isMe) botHitPlayer(bot, dealt, bot.x - HALF, bot.z - HALF);
+    else { const ob = findBot(id); if (ob) botHitBot(bot, ob, dealt, tx - HALF, tz - HALF); }
+  };
+  tryHit("me", mePos.x, mePos.z, true);
+  for (const ob of bots){ if (ob !== bot && ob.hp > 0) tryHit(ob.id, ob.x, ob.z, false); }
 }
 
 function updateBots(dt){
@@ -5231,7 +5390,15 @@ function updateBots(dt){
     if (bot.skillCds){
       for (const k in bot.skillCds) if (bot.skillCds[k] > 0) bot.skillCds[k] = Math.max(0, bot.skillCds[k] - bdt);
     }
-    let dx = mePos.x - bot.x, dz = mePos.z - bot.z;
+    // 目标选择：玩家或其他 AI（AI 之间也会互相攻击）
+    bot.targetT = (bot.targetT == null ? 0 : bot.targetT) - bdt;
+    if (bot.targetId && bot.targetId !== "me"){
+      const tb = findBot(bot.targetId);
+      if (!tb || tb === bot || tb.hp <= 0){ bot.targetId = "me"; bot.targetT = 0; }
+    }
+    if (bot.targetT <= 0) pickBotTarget(bot);
+    const tp = botTargetPos(bot);
+    let dx = tp.x - bot.x, dz = tp.z - bot.z;
     const dist = Math.hypot(dx, dz) || 1;
     dx /= dist; dz /= dist;
     const w = WEAPONS[bot.weaponId] || WEAPONS[DEFAULT_WEAPON];
@@ -5276,7 +5443,7 @@ function updateBots(dt){
         if (dist > range) continue;
         if (sid === "heal" && bot.hp >= bot.maxHp) continue;
         if (Math.random() < bdt * 0.8){
-          if (botCastSkill(bot, sid, dx, dz, dist, aimA)){
+          if (botCastSkill(bot, sid, dx, dz, dist, aimA, tp.x, tp.z, tp.id)){
             bot.skillCds[sid] = sk.cd * 0.9 + Math.random() * 3;
             syncBotPos(bot);
             break;
@@ -5394,11 +5561,8 @@ function skillQuake(team, mw){
     const dist = Math.hypot(dx, dz);
     if (dist < R + 2){
       localHitEnemy(id, e, dmg, tx - HALF, tz - HALF);
-      if (e.target){
-        const l = Math.max(0.1, dist);
-        e.target.x = clamp(tx + dx / l * 4.0, 1.5, GRID - 1.5);
-        e.target.z = clamp(tz + dz / l * 4.0, 1.5, GRID - 1.5);
-      }
+      const l = Math.max(0.1, dist);
+      pushEnemy(e, id, dx / l, dz / l, 4.0);   // 击退（AI 铁布衫 / 无敌帧不生效）
     }
   }
 }
@@ -5437,7 +5601,7 @@ function pushEnemy(e, id, ux, uz, dist){
   if (!e) return;
   const bot = findBot(id);
   if (bot){
-    if ((bot.ironT || 0) > 0) return;
+    if ((bot.ironT || 0) > 0 || bot.invuln > 0) return;
     const fixed = resolveCircle((bot.x + ux * dist) - HALF, (bot.z + uz * dist) - HALF, 0.9);
     bot.x = clamp(fixed.x + HALF, 2, GRID - 2);
     bot.z = clamp(fixed.z + HALF, 2, GRID - 2);
@@ -5645,14 +5809,24 @@ function updateBranchFx(dt){
     if (s.t >= total){
       // 收回完成：飞出阶段已命中的敌人必定再吃一次收回伤害（两次伤害保证）
       if (s.ownerBot){
-        if (s.hitOut.has("me") && !s.hitBack.has("me") && !((s.ownerBot.invT || 0) > 0) && !((state.invincibleT || 0) > 0)){
-          s.hitBack.add("me");
-          const px = mePos.x - HALF, pz = mePos.z - HALF;
-          spawnParticles(px, 1.0, pz, s.team, 16, { speed:12, up:5, life:0.5, white:0.15 });
-          addRing(px, pz, 0.3, 3.2, colorCss(s.team), 0.3);
-          doHitstop(0.05); shake = Math.max(shake, 0.8);
-          botHitPlayer(s.ownerBot, Math.round(34 * aiScale()), px, pz);
-        }
+        // 收回完成：飞出阶段已命中的敌人（玩家或其他 AI）必定再吃一次收回伤害
+        const finishHit = (id, wx, wz, isPlayer) => {
+          if (!s.hitOut.has(id) || s.hitBack.has(id)) return;
+          s.hitBack.add(id);
+          spawnParticles(wx, 1.0, wz, s.team, 16, { speed:12, up:5, life:0.5, white:0.15 });
+          addRing(wx, wz, 0.3, 3.2, colorCss(s.team), 0.3);
+          if (isPlayer){
+            if (!((s.ownerBot.invT || 0) > 0) && !((state.invincibleT || 0) > 0)){
+              doHitstop(0.05); shake = Math.max(shake, 0.8);
+              botHitPlayer(s.ownerBot, Math.round(34 * aiScale()), wx, wz);
+            }
+          } else {
+            const ob = findBot(id);
+            if (ob) botHitBot(s.ownerBot, ob, Math.round(34 * aiScale()), wx, wz);
+          }
+        };
+        finishHit("me", mePos.x - HALF, mePos.z - HALF, true);
+        for (const ob of bots){ if (ob !== s.ownerBot) finishHit(ob.id, ob.x - HALF, ob.z - HALF, false); }
       } else {
         for (const [id, e] of state.players){
           if (id === state.meId || !e.data) continue;
@@ -5675,18 +5849,29 @@ function updateBranchFx(dt){
     // 命中判定：飞出命中一次，收回再命中一次（共两次伤害）
     const phaseSet = outbound ? s.hitOut : s.hitBack;
     if (s.ownerBot){
-      if ((s.ownerBot.invT || 0) > 0 || (state.invincibleT || 0) > 0) continue;
-      const px = mePos.x - HALF, pz = mePos.z - HALF;
-      for (let i = 0; i < s.N; i++){
-        const d = s.dirs[i];
-        const bx = ow + d.dx * dist, bz = oz + d.dz * dist;
-        if (Math.hypot(px - bx, pz - bz) < 2.1 && !phaseSet.has("me")){
-          phaseSet.add("me");
-          spawnParticles(bx, 1.0, bz, s.team, 18, { speed:12, up:5, life:0.5, white:0.15 });
-          addRing(bx, bz, 0.3, 3.2, colorCss(s.team), 0.3);
-          doHitstop(0.05); shake = Math.max(shake, 0.8);
-          botHitPlayer(s.ownerBot, Math.round(34 * aiScale()), bx, bz);
-          break;
+      // AI 的疏枝：玩家与其它 AI 都会被打中（排除施放者自己）
+      const enemies = [{ id:"me", x: mePos.x - HALF, z: mePos.z - HALF, isPlayer:true }];
+      for (const ob of bots){ if (ob !== s.ownerBot && ob.hp > 0) enemies.push({ id:ob.id, x: ob.x - HALF, z: ob.z - HALF, isPlayer:false }); }
+      for (const en of enemies){
+        if (phaseSet.has(en.id)) continue;
+        for (let i = 0; i < s.N; i++){
+          const d = s.dirs[i];
+          const bx = ow + d.dx * dist, bz = oz + d.dz * dist;
+          if (Math.hypot(en.x - bx, en.z - bz) < 2.1){
+            phaseSet.add(en.id);
+            spawnParticles(bx, 1.0, bz, s.team, 18, { speed:12, up:5, life:0.5, white:0.15 });
+            addRing(bx, bz, 0.3, 3.2, colorCss(s.team), 0.3);
+            if (en.isPlayer){
+              if ((s.ownerBot.invT || 0) <= 0 && !((state.invincibleT || 0) > 0)){
+                doHitstop(0.05); shake = Math.max(shake, 0.8);
+                botHitPlayer(s.ownerBot, Math.round(34 * aiScale()), bx, bz);
+              }
+            } else {
+              const ob = findBot(en.id);
+              if (ob) botHitBot(s.ownerBot, ob, Math.round(34 * aiScale()), en.x, en.z);
+            }
+            break;
+          }
         }
       }
       continue;
@@ -6233,20 +6418,38 @@ function updateTsunami(dt){
         }
       }
     }
-    // 机器人施放的怒涛：只命中本地玩家
-    if (w.remote && w.bot && !w.hits.has("me")){
-      const rx = mePos.x - w.x, rz = mePos.z - w.z;
-      const along = rx * w.dx + rz * w.dz;
-      const across = rx * px + rz * pz;
-      if (Math.abs(along) < 2.8 && Math.abs(across) < w.width / 2){
-        w.hits.add("me");
-        if (!((state.invincibleT || 0) > 0)){
-          if (!((state.ironShirtT || 0) > 0)){
-            const fixed = resolveCircle((mePos.x + w.dx * 4) - HALF, (mePos.z + w.dz * 4) - HALF, 0.9);
-            mePos.x = clamp(fixed.x + HALF, 2, GRID - 2);
-            mePos.z = clamp(fixed.z + HALF, 2, GRID - 2);
+    // 机器人施放的怒涛：命中玩家与其它 AI
+    if (w.remote && w.bot){
+      if (!w.hits.has("me")){
+        const rx = mePos.x - w.x, rz = mePos.z - w.z;
+        const along = rx * w.dx + rz * w.dz;
+        const across = rx * px + rz * pz;
+        if (Math.abs(along) < 2.8 && Math.abs(across) < w.width / 2){
+          w.hits.add("me");
+          if (!((state.invincibleT || 0) > 0)){
+            if (!((state.ironShirtT || 0) > 0)){
+              const fixed = resolveCircle((mePos.x + w.dx * 4) - HALF, (mePos.z + w.dz * 4) - HALF, 0.9);
+              mePos.x = clamp(fixed.x + HALF, 2, GRID - 2);
+              mePos.z = clamp(fixed.z + HALF, 2, GRID - 2);
+            }
+            botHitPlayer(w.bot, Math.round(30 * aiScale()), mePos.x - HALF, mePos.z - HALF);
           }
-          botHitPlayer(w.bot, Math.round(30 * aiScale()), mePos.x - HALF, mePos.z - HALF);
+        }
+      }
+      for (const ob of bots){
+        if (ob === w.bot || ob.hp <= 0 || w.hits.has(ob.id)) continue;
+        const rx = ob.x - w.x, rz = ob.z - w.z;
+        const along = rx * w.dx + rz * w.dz;
+        const across = rx * px + rz * pz;
+        if (Math.abs(along) < 2.8 && Math.abs(across) < w.width / 2){
+          w.hits.add(ob.id);
+          if ((ob.ironT || 0) <= 0){
+            const fixed = resolveCircle((ob.x + w.dx * 4) - HALF, (ob.z + w.dz * 4) - HALF, 0.9);
+            ob.x = clamp(fixed.x + HALF, 2, GRID - 2);
+            ob.z = clamp(fixed.z + HALF, 2, GRID - 2);
+            syncBotPos(ob);
+          }
+          botHitBot(w.bot, ob, Math.round(30 * aiScale()), ob.x - HALF, ob.z - HALF);
         }
       }
     }
@@ -6697,7 +6900,7 @@ function updateDelayedBlasts(dt){
     const b = delayedBlasts[i];
     b.t -= dt;
     if (b.t <= 0){
-      explodeAt(b.wx, b.wz, b.color, b.r, b.dmg, b.side || (b.local ? "me" : "remote"));
+      explodeAt(b.wx, b.wz, b.color, b.r, b.dmg, b.side || (b.local ? "me" : "remote"), b.ownerId);
       delayedBlasts.splice(i, 1);
     }
   }
@@ -8543,7 +8746,7 @@ window.__SPLAT__ = {
   get audioState(){ return { hasCtx:!!audioCtx, state: audioCtx ? audioCtx.state : "none", hasGain:!!musicGain, gain: musicGain ? musicGain.gain.value : 0, step: musicStep, timer:!!musicTimer }; },
   selectWeapon, equipSkill, trySkill, toggleMono, toggleMusic, spawnRandomPickup, addBot, collectPickup,
   addXp, pickUpgrade, applyUpgrade, showNextUpgrade, resetProgression, computeMaxHp, baseMaxHp, healPlayer,
-  nearestEnemy, pushEnemy, castIronShirt, skillSecretBlade, skillSpinKick, castInvincible, skillBranchWhirl, updateBranchFx, clearBranchFx, botCastSkill, updateAuraVisuals, hurtFeedback, botHitPlayer, localHitEnemy, getTsunamiGeo, oceanWaves, updateDelayedBlasts, BOT_NAME_POOL, BOT_SKILL_POOL, BOT_TARGET,
+  nearestEnemy, pushEnemy, castIronShirt, skillSecretBlade, skillSpinKick, castInvincible, skillBranchWhirl, updateBranchFx, clearBranchFx, botCastSkill, updateAuraVisuals, hurtFeedback, botHitPlayer, botHitBot, pickBotTarget, botTargetPos, localHitEnemy, getTsunamiGeo, oceanWaves, updateDelayedBlasts, BOT_NAME_POOL, BOT_SKILL_POOL, BOT_TARGET,
   UPGRADES, xpToNext, fireRateMult, damageMult, moveSpeedMult, paintMult, absorbMult, cooldownMult, meleeDmgMult, meleeRangeMult, pickupRadiusMult,
   get progState(){ return { level:state.level, xp:+state.xp.toFixed(2), need:xpToNext(state.level), upgrades:Object.assign({}, state.upgrades), pending:state.pendingUpgrades, choices:state.upgradeChoices, absorbMaxBonus:+((state.absorbMaxBonus||0).toFixed(2)), hp:state.myHp, maxHp:state.myMaxHp }; },
   startScope, endScope, scopeShot, updateScope, meleeSwing, meleeSwingOld: null, spawnBigInkArea, updateWave, startWave,
